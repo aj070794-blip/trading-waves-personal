@@ -1,7 +1,7 @@
-streamlit
+
+yfinance
 pandas
 numpy
+requests
+pytz
 scipy
-smartapi-python
-pyotp
-streamlit-autorefresh
