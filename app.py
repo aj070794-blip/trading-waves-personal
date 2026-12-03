@@ -12,7 +12,7 @@ from scipy.stats import norm
 BOT_TOKEN = "8324365824:AAG70bG421h4V2x96lY0zO7w8T4B6f0n5gA"
 CHAT_ID = "5972025836"
 IST = pytz.timezone("Asia/Kolkata")
-LOG_FILE = "trade_log.csv"
+LOG_FILE = "smc_trade_log.csv"
 
 def send_telegram(msg, reply_to=None):
     url = f"https://telegram.org{BOT_TOKEN}/sendMessage"
@@ -90,6 +90,29 @@ def get_nse_oc(symbol, spot, side, is_idx):
     except Exception:
         return None
 
+def check_smc(df):
+    if len(df) < 15:
+        return False, False, "None"
+    c1, c2, c3 = df.iloc[-3], df.iloc[-2], df.iloc[-1]
+    bull_fvg = (c3['Low'] > c1['High']) and (c2['Close'] > c2['Open'])
+    bear_fvg = (c3['High'] < c1['Low']) and (c2['Close'] < c2['Open'])
+    prev_swing_high = df['High'].iloc[-12:-2].max()
+    prev_swing_low = df['Low'].iloc[-12:-2].min()
+    bull_bos = c3['Close'] > prev_swing_high
+    bear_bos = c3['Close'] < prev_swing_low
+    bull_sweep = (c3['Low'] < prev_swing_low) and (c3['Close'] > prev_swing_low)
+    bear_sweep = (c3['High'] > prev_swing_high) and (c3['Close'] < prev_swing_high)
+    bull_ob = (c2['Close'] < c2['Open']) and (c3['Close'] > c2['High']) and (c3['Close'] > c3['Open'])
+    bear_ob = (c2['Close'] > c2['Open']) and (c3['Close'] < c2['Low']) and (c3['Close'] < c3['Open'])
+    smc_bull = bull_fvg or bull_bos or bull_sweep or bull_ob
+    smc_bear = bear_fvg or bear_bos or bear_sweep or bear_ob
+    tags = []
+    if bull_fvg or bear_fvg: tags.append("FVG")
+    if bull_bos or bear_bos: tags.append("BOS")
+    if bull_sweep or bear_sweep: tags.append("Sweep")
+    if bull_ob or bear_ob: tags.append("OB")
+    return smc_bull, smc_bear, "+".join(tags) if tags else "None"
+
 def log_trade(sym, strike, opt_type, entry, exit_price, lot, status):
     file_exists = os.path.isfile(LOG_FILE)
     pnl = round((exit_price - entry) * lot)
@@ -112,18 +135,19 @@ def process_index(idx_name, info, data, active_trades, daily_trade_count):
     try:
         df = add_indicators(data[info["yf"]].dropna())
         today_df = df[df.index.date == df.index.date[-1]]
-        if len(today_df) < 2:
+        if len(today_df) < 15:
             return daily_trade_count
-        curr, prev = today_df.iloc[-1], today_df.iloc[-2]
+        curr = today_df.iloc[-1]
         spot = round(curr['Close'], 2)
-        bull = (prev['Close'] < prev['VWAP']) and (curr['Close'] > curr['VWAP']) and (curr['Close'] > curr['EMA_20'] > curr['EMA_50'] > curr['EMA_200']) and (55 <= curr['RSI'] <= 70) and (curr['MACD'] > curr['Signal'])
-        bear = (prev['Close'] > prev['VWAP']) and (curr['Close'] < curr['VWAP']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50'] < curr['EMA_200']) and (30 <= curr['RSI'] <= 45) and (curr['MACD'] < curr['Signal'])
+        smc_bull, smc_bear, smc_tag = check_smc(today_df)
+        bull = smc_bull and (curr['Close'] > curr['VWAP']) and (curr['Close'] > curr['EMA_20'] > curr['EMA_50']) and (52 <= curr['RSI'] <= 75) and (curr['MACD'] > curr['Signal'])
+        bear = smc_bear and (curr['Close'] < curr['VWAP']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50']) and (25 <= curr['RSI'] <= 48) and (curr['MACD'] < curr['Signal'])
         if bull or bear:
             opt_type = "CE" if bull else "PE"
             if idx_name == "SENSEX":
                 atm = round(spot / 100) * 100
                 strike = atm - 100 if bull else atm + 100
-                send_telegram(f"🔥 SENSEX ALERT: BUY SENSEX {strike} {opt_type}\nSpot: {spot}")
+                send_telegram(f"🔥 SENSEX SMC [{smc_tag}]: BUY SENSEX {strike} {opt_type}\nSpot: {spot}")
                 active_trades[idx_name] = {"done": True}
                 return daily_trade_count + 1
             side = "BUY" if bull else "SELL"
@@ -132,7 +156,7 @@ def process_index(idx_name, info, data, active_trades, daily_trade_count):
             if oc and oc['LTP'] > 0:
                 entry = round(oc['LTP'] * 1.01, 2)
                 t1, t2, sl = round(entry * 1.25, 2), round(entry * 1.50, 2), round(entry * 0.80, 2)
-                mid = send_telegram(f"🔥 INDEX ALERT: BUY {idx_name} {oc['Strike']} {opt_type} ABOVE {entry}\nTARGET :- {t1} / {t2}\nSL :- {sl}\nPCR: {oc['PCR']}")
+                mid = send_telegram(f"🔥 INDEX SMC [{smc_tag}]: BUY {idx_name} {oc['Strike']} {opt_type} ABOVE {entry}\nTARGET :- {t1} / {t2}\nSL :- {sl}\nPCR: {oc['PCR']}")
                 active_trades[idx_name] = {"strike": oc['Strike'], "type": opt_type, "entry": entry, "t1": t1, "t2": t2, "sl": sl, "lot": info['lot'], "mid": mid, "trig": False, "t1_hit": False, "spot": spot, "is_idx": True}
                 return daily_trade_count + 1
     except Exception:
@@ -143,13 +167,14 @@ def process_stock(sym, lot_sz, data, active_trades, daily_trade_count):
     try:
         df = add_indicators(data[sym + ".NS"].dropna())
         today_df = df[df.index.date == df.index.date[-1]]
-        if len(today_df) < 2:
+        if len(today_df) < 15:
             return daily_trade_count
-        curr, prev = today_df.iloc[-1], today_df.iloc[-2]
+        curr = today_df.iloc[-1]
         spot = round(curr['Close'], 2)
-        hvol = curr['Volume'] > (1.5 * curr['Avg_Vol'])
-        bull = (((prev['Close'] < prev['VWAP']) and (curr['Close'] > curr['VWAP']) and hvol) or ((prev['Close'] > prev['VWAP']) and (curr['Low'] <= prev['VWAP'] * 1.001) and (curr['Close'] > curr['VWAP']))) and (curr['Close'] > curr['Open']) and (curr['Close'] > curr['EMA_20'] > curr['EMA_50'] > curr['EMA_200']) and (55 <= curr['RSI'] <= 70) and (curr['MACD'] > curr['Signal'])
-        bear = (((prev['Close'] > prev['VWAP']) and (curr['Close'] < curr['VWAP']) and hvol) or ((prev['Close'] < prev['VWAP']) and (curr['High'] >= prev['VWAP'] * 0.999) and (curr['Close'] < curr['VWAP']))) and (curr['Close'] < curr['Open']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50'] < curr['EMA_200']) and (30 <= curr['RSI'] <= 45) and (curr['MACD'] < curr['Signal'])
+        hvol = curr['Volume'] > (1.2 * curr['Avg_Vol'])
+        smc_bull, smc_bear, smc_tag = check_smc(today_df)
+        bull = smc_bull and hvol and (curr['Close'] > curr['VWAP']) and (curr['Close'] > curr['Open']) and (curr['Close'] > curr['EMA_20'] > curr['EMA_50']) and (52 <= curr['RSI'] <= 75) and (curr['MACD'] > curr['Signal'])
+        bear = smc_bear and hvol and (curr['Close'] < curr['VWAP']) and (curr['Close'] < curr['Open']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50']) and (25 <= curr['RSI'] <= 48) and (curr['MACD'] < curr['Signal'])
         if bull or bear:
             opt_type = "CE" if bull else "PE"
             side = "BUY" if bull else "SELL"
@@ -158,19 +183,7 @@ def process_stock(sym, lot_sz, data, active_trades, daily_trade_count):
             if oc and oc['LTP'] > 0:
                 oi_ok = (oc['PE_COI'] > oc['CE_COI'] and oc['PCR'] >= 0.8) if bull else (oc['CE_COI'] > oc['PE_COI'] and oc['PCR'] <= 0.8)
                 delta = fast_delta(spot, oc['Strike'], oc['Expiry'], oc['IV'], opt_type)
-                if oi_ok and ((delta >= 0.55) if bull else (delta <= -0.55)):
+                if oi_ok and ((delta >= 0.50) if bull else (delta <= -0.50)):
                     entry = round(oc['LTP'] * 1.01, 2)
                     t1, t2, sl = round(entry * 1.25, 2), round(entry * 1.50, 2), round(entry * 0.80, 2)
                     be = round(oc['Strike'] + entry, 2) if bull else round(oc['Strike'] - entry, 2)
-                    mid = send_telegram(f"BUY {sym} {oc['Strike']} {opt_type} ABOVE {entry}\nTARGET :- {t1} / {t2}\nSL :- {sl}\nBreakeven: {be} | Delta: {delta} | PCR: {oc['PCR']}")
-                    active_trades[sym] = {"strike": oc['Strike'], "type": opt_type, "entry": entry, "t1": t1, "t2": t2, "sl": sl, "lot": lot_sz, "mid": mid, "trig": False, "t1_hit": False, "spot": spot, "is_idx": False}
-                    return daily_trade_count + 1
-    except Exception:
-        pass
-    return daily_trade_count
-
-indices_map = {"NIFTY": {"yf": "^NSEI", "lot": 75}, "BANKNIFTY": {"yf": "^NSEBANK", "lot": 30}, "SENSEX": {"yf": "^BSESN", "lot": 20}}
-fno_lots = {
-    "AXISBANK": 625, "RELIANCE": 250, "HDFCBANK": 550, "ICICIBANK": 700, "SBIN": 750, "INFY": 400, "TCS": 175, "BAJFINANCE": 125, "LT": 150, "SUNPHARMA": 350,
-    "MARUTI": 50, "M&M": 350, "KOTAKBANK": 400, "BHARTIARTL": 475, "ITC": 1600, "HINDUNILVR": 300, "TATASTEEL": 5500, "ADANIENT": 300, "ADANIPORTS": 400, "NTPC": 1500,
-    "POWERGRID": 1800, "ONGC": 1925, "COALINDIA": 1050, "BAJAJFINSV": 500, "TITAN": 175, "ASIANPAINT": 200, "ULTRACEMCO": 50, "HCLTECH": 350, "WIPRO": 1500, "TECHM": 600,
