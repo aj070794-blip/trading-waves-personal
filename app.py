@@ -189,11 +189,13 @@ while True:
         data = yf.download(tickers, period="15d", interval="5m", group_by="ticker", threads=True, progress=False, auto_adjust=True)
 
         for idx_name, info in indices_map.items():
-            if idx_name in active_trades or daily_trade_count >= MAX_DAILY_TRADES: continue
+            if idx_name in active_trades or daily_trade_count >= MAX_DAILY_TRADES:
+                continue
             try:
                 df = add_indicators(data[info["yf"]].dropna())
                 today_df = df[df.index.date == df.index.date[-1]]
-                if len(today_df) < 15: continue
+                if len(today_df) < 15:
+                    continue
                 
                 curr = today_df.iloc[-1]
                 spot = round(curr['Close'], 2)
@@ -211,4 +213,5 @@ while True:
                         active_trades[idx_name] = {"done": True}
                         daily_trade_count += 1
                     else:
-                        oc = get_nse_oc(idx_name, spot, "BUY" if bull else "SELL", True)
+                        side = "BUY" if bull else "SELL"
+                        oc = get_nse_oc(idx_name, spot, side, True)
