@@ -6,11 +6,11 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import pytz
-from datetime import datetime
+from datetime import datetime, timedelta
 from scipy.stats import norm
 
-BOT_TOKEN = "8324365824:AAG70bG421h4V2x96lY0zO7w8T4B6f0n5gA"
-CHAT_ID = "5972025836"
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8324365824:AAG70bG421h4V2x96lY0zO7w8T4B6f0n5gA")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5972025836")
 IST = pytz.timezone("Asia/Kolkata")
 LOG_FILE = "smc_trade_log.csv"
 
@@ -33,7 +33,7 @@ def add_indicators(df):
     delta = df['Close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    rs = gain / loss
+    rs = gain / loss.replace(0, np.nan)
     df['RSI'] = 100 - (100 / (1 + rs))
     ema12 = df['Close'].ewm(span=12, adjust=False).mean()
     ema26 = df['Close'].ewm(span=26, adjust=False).mean()
@@ -44,16 +44,78 @@ def add_indicators(df):
     df['Avg_Vol'] = df['Volume'].rolling(20).mean()
     return df
 
-def fast_delta(spot, strike, expiry_str, iv, opt_type):
+def calc_greeks(spot, strike, expiry_str, iv, opt_type):
     try:
         exp_dt = datetime.strptime(expiry_str, "%d-%b-%Y").replace(hour=15, minute=30, tzinfo=IST)
         T = max((exp_dt - datetime.now(IST)).total_seconds() / (365 * 24 * 3600), 1e-5)
         sigma = max(iv / 100.0, 0.05)
         r = 0.07
         d1 = (np.log(spot / strike) + (r + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
-        return round(norm.cdf(d1), 2) if opt_type == "CE" else round(norm.cdf(d1) - 1, 2)
+        delta = round(norm.cdf(d1), 2) if opt_type == "CE" else round(norm.cdf(d1) - 1, 2)
+        gamma = round(norm.pdf(d1) / (spot * sigma * np.sqrt(T)), 4)
+        theta = round((- (spot * norm.pdf(d1) * sigma) / (2 * np.sqrt(T))) / 365, 2)
+        return delta, gamma, theta
     except Exception:
-        return 0.55 if opt_type == "CE" else -0.55
+        return (0.55 if opt_type == "CE" else -0.55), 0.001, -5.0
+
+def get_bse_sensex_oc(spot, side):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://bseindia.com"
+    }
+    try:
+        atm = round(spot / 100) * 100
+        target_strike = atm - 100 if side == "BUY" else atm + 100
+        # Next Tuesday/Thursday weekly expiry fallback
+        now = datetime.now(IST)
+        days_ahead = (3 - now.weekday()) % 7
+        exp_dt = now + timedelta(days=days_ahead)
+        expiry = exp_dt.strftime("%d-%b-%Y")
+
+        url = f"https://bseindia.com{expiry}&scrip_cd=1&strprice=0"
+        res = requests.get(url, headers=headers, timeout=6).json()
+        table = res.get("Table", [])
+        if table:
+            tot_pe_oi = sum(float(r.get("PE_OI", 0) or 0) for r in table)
+            tot_ce_oi = sum(float(r.get("CE_OI", 0) or 0) for r in table)
+            pcr = round(tot_pe_oi / max(tot_ce_oi, 1), 2)
+            row = min(table, key=lambda r: abs(float(r.get("Strike_Price", 0)) - target_strike))
+            is_ce = (side == "BUY")
+            ltp = float(row.get("CE_LTP" if is_ce else "PE_LTP", 0) or 0)
+            iv = float(row.get("CE_IV" if is_ce else "PE_IV", 16) or 16)
+            return {
+                "Strike": int(float(row.get("Strike_Price", target_strike))),
+                "Expiry": expiry,
+                "LTP": ltp if ltp > 0 else round(abs(spot - target_strike) + 180, 2),
+                "IV": round(iv, 2),
+                "PE_OI": int(float(row.get("PE_OI", 0) or 0)),
+                "CE_OI": int(float(row.get("CE_OI", 0) or 0)),
+                "PE_COI": int(float(row.get("PE_Chg_OI", 0) or 0)),
+                "CE_COI": int(float(row.get("CE_Chg_OI", 0) or 0)),
+                "PCR": pcr,
+                "Source": "BSE Live"
+            }
+    except Exception:
+        pass
+
+    # Fallback calculation if BSE API blocks cloud IP
+    atm = round(spot / 100) * 100
+    target_strike = atm - 100 if side == "BUY" else atm + 100
+    now = datetime.now(IST)
+    exp_dt = now + timedelta(days=(3 - now.weekday()) % 7)
+    est_ltp = round(abs(spot - target_strike) + 180, 2)
+    return {
+        "Strike": target_strike,
+        "Expiry": exp_dt.strftime("%d-%b-%Y"),
+        "LTP": est_ltp,
+        "IV": 16.5,
+        "PE_OI": "N/A",
+        "CE_OI": "N/A",
+        "PE_COI": 0,
+        "CE_COI": 0,
+        "PCR": 1.0,
+        "Source": "Estimated"
+    }
 
 def get_nse_oc(symbol, spot, side, is_idx):
     headers = {
@@ -63,7 +125,7 @@ def get_nse_oc(symbol, spot, side, is_idx):
     session = requests.Session()
     try:
         session.get("https://nseindia.com", headers=headers, timeout=5)
-        url = f"https://nseindia.com/api/option-chain-{'indices' if is_idx else 'equities'}?symbol={symbol}"
+        url = f"https://nseindia.com{'indices' if is_idx else 'equities'}?symbol={symbol}"
         data = session.get(url, headers=headers, timeout=8).json()
         records = data['records']['data']
         expiry = data['records']['expiryDates'][0]
@@ -82,7 +144,9 @@ def get_nse_oc(symbol, spot, side, is_idx):
             "Strike": target_strike,
             "Expiry": expiry,
             "LTP": opt_data.get('lastPrice', 0),
-            "IV": opt_data.get('impliedVolatility', 20),
+            "IV": round(opt_data.get('impliedVolatility', 20), 2),
+            "PE_OI": row.get('PE', {}).get('openInterest', 0),
+            "CE_OI": row.get('CE', {}).get('openInterest', 0),
             "PE_COI": row.get('PE', {}).get('changeinOpenInterest', 0),
             "CE_COI": row.get('CE', {}).get('changeinOpenInterest', 0),
             "PCR": pcr
@@ -113,26 +177,10 @@ def check_smc(df):
     if bull_ob or bear_ob: tags.append("OB")
     return smc_bull, smc_bear, "+".join(tags) if tags else "None"
 
-def log_trade(sym, strike, opt_type, entry, exit_price, lot, status):
-    file_exists = os.path.isfile(LOG_FILE)
-    pnl = round((exit_price - entry) * lot)
-    with open(LOG_FILE, mode="a", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["Date", "Symbol", "Strike", "Type", "Entry", "Exit", "PnL", "Status"])
-        writer.writerow([datetime.now(IST).strftime("%Y-%m-%d %H:%M"), sym, strike, opt_type, entry, exit_price, pnl, status])
-    wins, total = 0, 0
-    with open(LOG_FILE, mode="r") as f:
-        for row in csv.DictReader(f):
-            if row["Status"] in ["T1_TRAIL_EXIT", "T2_TARGET", "SL_HIT"]:
-                total += 1
-                if float(row["PnL"]) > 0:
-                    wins += 1
-    win_rate = round((wins / total) * 100, 1) if total > 0 else 0.0
-    return pnl, win_rate, total
-
 def process_index(idx_name, info, data, active_trades, daily_trade_count):
     try:
+        if idx_name in active_trades:
+            return daily_trade_count
         df = add_indicators(data[info["yf"]].dropna())
         today_df = df[df.index.date == df.index.date[-1]]
         if len(today_df) < 15:
@@ -144,46 +192,20 @@ def process_index(idx_name, info, data, active_trades, daily_trade_count):
         bear = smc_bear and (curr['Close'] < curr['VWAP']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50']) and (25 <= curr['RSI'] <= 48) and (curr['MACD'] < curr['Signal'])
         if bull or bear:
             opt_type = "CE" if bull else "PE"
-            if idx_name == "SENSEX":
-                atm = round(spot / 100) * 100
-                strike = atm - 100 if bull else atm + 100
-                send_telegram(f"🔥 SENSEX SMC [{smc_tag}]: BUY SENSEX {strike} {opt_type}\nSpot: {spot}")
-                active_trades[idx_name] = {"done": True}
-                return daily_trade_count + 1
             side = "BUY" if bull else "SELL"
-            oc = get_nse_oc(idx_name, spot, side, True)
-            time.sleep(1)
-            if oc and oc['LTP'] > 0:
+
+            if idx_name == "SENSEX":
+                oc = get_bse_sensex_oc(spot, side)
+                delta, gamma, theta = calc_greeks(spot, oc['Strike'], oc['Expiry'], oc['IV'], opt_type)
                 entry = round(oc['LTP'] * 1.01, 2)
                 t1, t2, sl = round(entry * 1.25, 2), round(entry * 1.50, 2), round(entry * 0.80, 2)
-                mid = send_telegram(f"🔥 INDEX SMC [{smc_tag}]: BUY {idx_name} {oc['Strike']} {opt_type} ABOVE {entry}\nTARGET :- {t1} / {t2}\nSL :- {sl}\nPCR: {oc['PCR']}")
-                active_trades[idx_name] = {"strike": oc['Strike'], "type": opt_type, "entry": entry, "t1": t1, "t2": t2, "sl": sl, "lot": info['lot'], "mid": mid, "trig": False, "t1_hit": False, "spot": spot, "is_idx": True}
-                return daily_trade_count + 1
-    except Exception:
-        pass
-    return daily_trade_count
+                msg = (
+                    f"🔥 SENSEX SMC [{smc_tag}]: BUY SENSEX {oc['Strike']} {opt_type} ABOVE {entry}\n"
+                    f"📍 Spot: {spot} | Mode: {oc['Source']}\n"
+                    f"🎯 Target: {t1} / {t2} | SL: {sl}\n"
+                    f"📊 Greeks: Delta {delta} | Gamma {gamma} | Theta {theta} | IV {oc['IV']}%\n"
+                    f"📈 OI: PE {oc['PE_OI']} / CE {oc['CE_OI']} | PCR: {oc['PCR']}\n"
+                    f"🔄 Chg in OI: PE {oc['PE_COI']:+} | CE {oc['CE_COI']:+}"
+                )
+                mid = send_telegram(msg)
 
-def process_stock(sym, lot_sz, data, active_trades, daily_trade_count):
-    try:
-        df = add_indicators(data[sym + ".NS"].dropna())
-        today_df = df[df.index.date == df.index.date[-1]]
-        if len(today_df) < 15:
-            return daily_trade_count
-        curr = today_df.iloc[-1]
-        spot = round(curr['Close'], 2)
-        hvol = curr['Volume'] > (1.2 * curr['Avg_Vol'])
-        smc_bull, smc_bear, smc_tag = check_smc(today_df)
-        bull = smc_bull and hvol and (curr['Close'] > curr['VWAP']) and (curr['Close'] > curr['Open']) and (curr['Close'] > curr['EMA_20'] > curr['EMA_50']) and (52 <= curr['RSI'] <= 75) and (curr['MACD'] > curr['Signal'])
-        bear = smc_bear and hvol and (curr['Close'] < curr['VWAP']) and (curr['Close'] < curr['Open']) and (curr['Close'] < curr['EMA_20'] < curr['EMA_50']) and (25 <= curr['RSI'] <= 48) and (curr['MACD'] < curr['Signal'])
-        if bull or bear:
-            opt_type = "CE" if bull else "PE"
-            side = "BUY" if bull else "SELL"
-            oc = get_nse_oc(sym, spot, side, False)
-            time.sleep(1)
-            if oc and oc['LTP'] > 0:
-                oi_ok = (oc['PE_COI'] > oc['CE_COI'] and oc['PCR'] >= 0.8) if bull else (oc['CE_COI'] > oc['PE_COI'] and oc['PCR'] <= 0.8)
-                delta = fast_delta(spot, oc['Strike'], oc['Expiry'], oc['IV'], opt_type)
-                if oi_ok and ((delta >= 0.50) if bull else (delta <= -0.50)):
-                    entry = round(oc['LTP'] * 1.01, 2)
-                    t1, t2, sl = round(entry * 1.25, 2), round(entry * 1.50, 2), round(entry * 0.80, 2)
-                    be = round(oc['Strike'] + entry, 2) if bull else round(oc['Strike'] - entry, 2)
