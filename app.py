@@ -1,4 +1,4 @@
-import time, os, requests, pytz
+import time, os, csv, requests, pytz
 import yfinance as yf
 import numpy as np
 from datetime import datetime, timedelta
@@ -7,12 +7,33 @@ from scipy.stats import norm
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8324365824:AAG70bG421h4V2x96lY0zO7w8T4B6f0n5gA")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5972025836")
 IST = pytz.timezone("Asia/Kolkata")
+LOG_FILE = "smc_trade_log.csv"
 
-def send_telegram(msg):
+def send_telegram(msg, reply_to=None):
+    payload = {"chat_id": CHAT_ID, "text": msg}
+    if reply_to: payload["reply_to_message_id"] = reply_to
     try:
-        requests.post(f"https://telegram.org{BOT_TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": msg}, timeout=10)
+        res = requests.post(f"https://telegram.org{BOT_TOKEN}/sendMessage", json=payload, timeout=10).json()
+        return res.get("result", {}).get("message_id")
     except Exception:
-        pass
+        return None
+
+def record_stats(name, strike, opt_type, entry, exit_p, lot, status):
+    exists = os.path.isfile(LOG_FILE)
+    pnl = round((exit_p - entry) * lot)
+    with open(LOG_FILE, "a", newline="") as f:
+        w = csv.writer(f)
+        if not exists: w.writerow(["Date", "Symbol", "Strike", "Type", "Entry", "Exit", "PnL", "Status"])
+        w.writerow([datetime.now(IST).strftime("%Y-%m-%d %H:%M"), name, strike, opt_type, entry, exit_p, pnl, status])
+    wins, total, net_pnl = 0, 0, 0
+    with open(LOG_FILE, "r") as f:
+        for r in csv.DictReader(f):
+            total += 1
+            p = float(r["PnL"])
+            net_pnl += p
+            if p > 0: wins += 1
+    win_pct = round((wins / total) * 100, 1) if total > 0 else 0.0
+    return pnl, win_pct, wins, total, round(net_pnl)
 
 def add_indicators(df):
     df = df.copy()
@@ -41,10 +62,10 @@ def calc_greeks(spot, strike, expiry_str, iv, opt_type):
     except Exception:
         return (0.55 if opt_type == "CE" else -0.55), 0.001, -5.0
 
-def get_oc(symbol, spot, side, is_idx):
+def get_oc(symbol, spot, side, is_idx, fixed_strike=None):
     if symbol == "SENSEX":
         atm = round(spot / 100) * 100
-        strike = atm - 100 if side == "BUY" else atm + 100
+        strike = fixed_strike if fixed_strike else (atm - 100 if side == "BUY" else atm + 100)
         exp = (datetime.now(IST) + timedelta(days=(3 - datetime.now(IST).weekday()) % 7)).strftime("%d-%b-%Y")
         return {"Strike": strike, "Expiry": exp, "LTP": round(abs(spot - strike) + 180, 2), "IV": 16.5, "PE_OI": "BSE", "CE_OI": "BSE", "PE_COI": 1, "CE_COI": 0, "PCR": 1.0}
     headers = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"}
@@ -57,7 +78,7 @@ def get_oc(symbol, spot, side, is_idx):
         pcr = round(sum(r.get('PE', {}).get('openInterest', 0) for r in filt) / max(sum(r.get('CE', {}).get('openInterest', 0) for r in filt), 1), 2)
         strikes = sorted(list(set(r['strikePrice'] for r in filt)))
         idx = strikes.index(min(strikes, key=lambda x: abs(x - spot)))
-        strike = strikes[max(0, idx - 1)] if side == "BUY" else strikes[min(len(strikes) - 1, idx + 1)]
+        strike = fixed_strike if fixed_strike else (strikes[max(0, idx - 1)] if side == "BUY" else strikes[min(len(strikes) - 1, idx + 1)])
         row = next(r for r in filt if r['strikePrice'] == strike)
         opt = row.get('CE' if side == "BUY" else 'PE', {})
         return {"Strike": strike, "Expiry": exp, "LTP": opt.get('lastPrice', 0), "IV": round(opt.get('impliedVolatility', 20), 2), "PE_OI": row.get('PE', {}).get('openInterest', 0), "CE_OI": row.get('CE', {}).get('openInterest', 0), "PE_COI": row.get('PE', {}).get('changeinOpenInterest', 0), "CE_COI": row.get('CE', {}).get('changeinOpenInterest', 0), "PCR": pcr}
@@ -74,9 +95,40 @@ def check_smc(df):
     tags = [t for t, cond in [("FVG", b_fvg or s_fvg), ("BOS", b_bos or s_bos), ("Sweep", b_swp or s_swp), ("OB", b_ob or s_ob)] if cond]
     return (b_fvg or b_bos or b_swp or b_ob), (s_fvg or s_bos or s_swp or s_ob), "+".join(tags) if tags else "None"
 
-def scan_symbol(name, yf_sym, is_idx, data, done, count):
+def track_trades(active, data, stats):
+    for name in list(active.keys()):
+        t = active[name]
+        if t.get("closed"): continue
+        try:
+            spot = round(data[t["yf"]]['Close'].dropna().iloc[-1], 2)
+            oc = get_oc(name, spot, t["side"], t["is_idx"], t["strike"])
+            if not oc or oc['LTP'] <= 0: continue
+            ltp = oc['LTP']
+            if not t["trig"] and ltp >= t["entry"]:
+                t["trig"] = True
+                send_telegram(f"✅ ENTRY ACTIVE: {name} {t['strike']} {t['type']} @ {ltp}", t["mid"])
+            elif t["trig"]:
+                if ltp >= t["t2"]:
+                    pnl, wp, w, tot, npnl = record_stats(name, t['strike'], t['type'], t['entry'], ltp, t['lot'], "T2_WIN")
+                    stats.update({"wp": wp, "w": w, "tot": tot, "npnl": npnl})
+                    send_telegram(f"🏆 FULL PROFIT BOOKED (T2): {name} {t['strike']} {t['type']} @ {ltp}\n💵 Trade P&L: +₹{pnl} | 🎯 Win Rate: {wp}% ({w}/{tot})", t["mid"])
+                    t["closed"] = True
+                elif ltp >= t["t1"] and not t["t1_hit"]:
+                    t["t1_hit"], t["sl"] = True, t["entry"]
+                    send_telegram(f"💰 BOOK 50% PROFIT (T1): {name} {t['strike']} {t['type']} @ {ltp} | Trail SL to Cost ({t['entry']})", t["mid"])
+                elif ltp <= t["sl"]:
+                    status = "TRAIL_EXIT" if t["t1_hit"] else "SL_HIT"
+                    pnl, wp, w, tot, npnl = record_stats(name, t['strike'], t['type'], t['entry'], ltp, t['lot'], status)
+                    stats.update({"wp": wp, "w": w, "tot": tot, "npnl": npnl})
+                    lbl = "🛡️ TRAIL COST EXIT" if t["t1_hit"] else "🛑 SL HIT - EXIT"
+                    send_telegram(f"{lbl}: {name} {t['strike']} {t['type']} @ {ltp}\n💵 Trade P&L: ₹{pnl} | 🎯 Win Rate: {wp}% ({w}/{tot})", t["mid"])
+                    t["closed"] = True
+        except Exception:
+            pass
+
+def scan_symbol(name, yf_sym, is_idx, lot, data, active, count):
     try:
-        if name in done or count >= 5: return count
+        if name in active or count >= 5: return count
         df = add_indicators(data[yf_sym].dropna())
         tdf = df[df.index.date == df.index.date[-1]]
         if len(tdf) < 15: return count
@@ -94,31 +146,12 @@ def scan_symbol(name, yf_sym, is_idx, data, done, count):
                 delta, gamma, theta = calc_greeks(spot, oc['Strike'], oc['Expiry'], oc['IV'], opt_type)
                 if oi_ok and ((delta >= 0.45) if bull else (delta <= -0.45)):
                     entry = round(oc['LTP'] * 1.01, 2)
-                    send_telegram(f"🔥 {name} SMC [{tag}]: BUY {oc['Strike']} {opt_type} ABOVE {entry}\nSpot: {spot} | Tgt: {round(entry*1.25,2)}/{round(entry*1.5,2)} | SL: {round(entry*0.8,2)}\nGreeks: D={delta}, G={gamma}, T={theta}, IV={oc['IV']}%\nOI: PE {oc['PE_OI']}/CE {oc['CE_OI']} | ChgOI: PE {oc['PE_COI']:+}/CE {oc['CE_COI']:+} | PCR:{oc['PCR']}")
-                    done.add(name)
+                    t1, t2, sl = round(entry*1.25, 2), round(entry*1.5, 2), round(entry*0.8, 2)
+                    mid = send_telegram(f"🔥 {name} SMC [{tag}]: BUY {oc['Strike']} {opt_type} ABOVE {entry}\nSpot: {spot} | Tgt: {t1}/{t2} | SL: {sl}\nGreeks: D={delta}, G={gamma}, T={theta}, IV={oc['IV']}%\nOI: PE {oc['PE_OI']}/CE {oc['CE_OI']} | ChgOI: PE {oc['PE_COI']:+}/CE {oc['CE_COI']:+} | PCR:{oc['PCR']}")
+                    active[name] = {"yf": yf_sym, "is_idx": is_idx, "side": side, "strike": oc['Strike'], "type": opt_type, "entry": entry, "t1": t1, "t2": t2, "sl": sl, "lot": lot, "mid": mid, "trig": False, "t1_hit": False, "closed": False}
                     return count + 1
     except Exception:
         pass
     return count
 
 def main():
-    items = [("NIFTY", "^NSEI", True), ("BANKNIFTY", "^NSEBANK", True), ("SENSEX", "^BSESN", True)] + [(s, s+".NS", False) for s in ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "AXISBANK", "TATAMOTORS", "BAJFINANCE", "LT"]]
-    tickers = [x[1] for x in items]
-    done, count = set(), 0
-    send_telegram("✅ SMC + Greeks + OI Algo Started!")
-    while True:
-        now = datetime.now(IST)
-        is_open = (now.weekday() < 5) and ((now.hour == 9 and now.minute >= 15) or (10 <= now.hour <= 14) or (now.hour == 15 and now.minute <= 20))
-        try:
-            data = yf.download(tickers, period="5d", interval="5m", group_by="ticker", progress=False)
-            for name, yf_sym, is_idx in items:
-                count = scan_symbol(name, yf_sym, is_idx, data, done, count)
-        except Exception:
-            pass
-        if not is_open:
-            send_telegram(f"ℹ️ Test Scan Complete (Market Closed). Signals: {count}")
-            break
-        time.sleep(60)
-
-if __name__ == "__main__":
-    main()
