@@ -10,8 +10,8 @@ from datetime import datetime
 from scipy.stats import norm
 
 # ================= 1. TELEGRAM DETAILS =================
-BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN"  # <-- यहाँ अपना BotFather वाला Token डालें
-CHAT_ID = "5972025836"                 # <-- आपकी Chat ID पहले से डाल दी गई है
+BOT_TOKEN = "8324365824:AAG70bG421h4V2x96lY0zO7w8T4B6f0n5gA"
+CHAT_ID = "5972025836"
 IST = pytz.timezone("Asia/Kolkata")
 LOG_FILE = "smc_trade_log.csv"
 
@@ -211,3 +211,4 @@ while True:
                         active_trades[idx_name] = {"done": True}
                         daily_trade_count += 1
                     else:
+                        oc = get_nse_oc(idx_name, spot, "BUY" if bull else "SELL", True)
