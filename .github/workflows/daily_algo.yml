@@ -2,13 +2,17 @@ name: Daily SMC Algo
 
 on:
   schedule:
-    - cron: '10 4 * * 1-5'
-  workflow_dispatch:
+    # सोमवार से शुक्रवार (IST 09:25 AM से 03:25 PM = UTC 03:55 से 09:55) हर 5 मिनट में
+    - cron: '55 3 * * 1-5'
+    - cron: '*/5 4-9 * * 1-5'
+  workflow_dispatch: # मैन्युअल टेस्ट करने के लिए
+
+permissions:
+  contents: write
 
 jobs:
   run-algo:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
 
     steps:
       - name: Checkout code
@@ -20,10 +24,19 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run SMC Algo
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python app.py
+
+      - name: Save Trade State
+        run: |
+          git config --local user.email "github-actions[bot]@https://github.com"
+          git config --local user.name "github-actions[bot]"
+          git add trade_state.json || true
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update daily trade state" && git push)
