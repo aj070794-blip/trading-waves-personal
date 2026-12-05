@@ -1,7 +1,6 @@
-
 yfinance
 pandas
 numpy
 requests
 pytz
-scipy
+
